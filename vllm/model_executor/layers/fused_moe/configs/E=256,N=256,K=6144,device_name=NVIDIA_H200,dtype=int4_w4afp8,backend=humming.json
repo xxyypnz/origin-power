@@ -1,0 +1,205 @@
+{
+    "valid_shape_m_upper": 4608,
+    "w13": [
+        [
+            0,
+            512,
+            {
+                "mma_type": "wgmma",
+                "block_shape": [
+                    8,
+                    256,
+                    128
+                ],
+                "warp_shape": [
+                    8,
+                    32,
+                    128
+                ],
+                "num_stages": 4,
+                "num_ctas_per_sm": 2,
+                "use_tma": true,
+                "use_warp_spec": true,
+                "use_stream_k": true,
+                "wgmma_use_late_as": false,
+                "wgmma_split_issue_wait": false,
+                "smem_reuse_mode": "none",
+                "raster_group_m": 1,
+                "producer_stage_unroll": 2,
+                "use_tma_a": false,
+                "use_tma_c": false,
+                "use_tma_as": false,
+                "use_tma_as2": false
+            }
+        ],
+        [
+            512,
+            2560,
+            {
+                "num_sms": 132,
+                "use_f16_accum": false,
+                "mma_type": "wgmma",
+                "block_shape": [
+                    16,
+                    512,
+                    128
+                ],
+                "warp_shape": [
+                    16,
+                    32,
+                    128
+                ],
+                "use_tma": true,
+                "evict_weights_first": false,
+                "use_warp_spec": true,
+                "multi_cast_size_a": 1,
+                "multi_cast_size_b": 1,
+                "use_tma_a": false,
+                "use_tma_as": false,
+                "use_tma_as2": false,
+                "use_tma_b": true,
+                "use_tma_c": false,
+                "use_tma_bs": true,
+                "use_tma_bs2": true,
+                "use_tma_bzp": true,
+                "use_tma_bias": true,
+                "num_stages": 3,
+                "use_stream_k": false,
+                "num_ctas_per_sm": 1,
+                "raster_group_m": 5,
+                "smem_reuse_mode": "none",
+                "output_chunk_rows": 64,
+                "wgmma_split_issue_wait": true,
+                "producer_stage_unroll": null,
+                "consumer_stage_unroll": null,
+                "producer_registers": 40
+            }
+        ],
+        [
+            2560,
+            4608,
+            {
+                "mma_type": "wgmma",
+                "block_shape": [
+                    24,
+                    256,
+                    128
+                ],
+                "warp_shape": [
+                    24,
+                    32,
+                    128
+                ],
+                "num_stages": 4,
+                "num_ctas_per_sm": 2,
+                "use_warp_spec": true,
+                "use_tma": true,
+                "use_stream_k": true,
+                "smem_reuse_mode": "none",
+                "producer_stage_unroll": 1,
+                "wgmma_split_issue_wait": true,
+                "wgmma_use_late_as": false,
+                "raster_group_m": 1,
+                "use_tma_a": false,
+                "use_tma_c": false,
+                "use_tma_as": false,
+                "use_tma_as2": false
+            }
+        ]
+    ],
+    "w2": [
+        [
+            0,
+            512,
+            {
+                "mma_type": "wgmma",
+                "block_shape": [
+                    8,
+                    256,
+                    128
+                ],
+                "warp_shape": [
+                    8,
+                    32,
+                    128
+                ],
+                "num_stages": 4,
+                "num_ctas_per_sm": 2,
+                "use_tma": true,
+                "use_warp_spec": true,
+                "use_stream_k": false,
+                "wgmma_use_late_as": false,
+                "wgmma_split_issue_wait": false,
+                "smem_reuse_mode": "none",
+                "raster_group_m": 1,
+                "producer_stage_unroll": 2,
+                "use_tma_a": false,
+                "use_tma_c": false,
+                "use_tma_as": false,
+                "use_tma_as2": false
+            }
+        ],
+        [
+            512,
+            2560,
+            {
+                "mma_type": "wgmma",
+                "block_shape": [
+                    16,
+                    256,
+                    128
+                ],
+                "warp_shape": [
+                    16,
+                    32,
+                    128
+                ],
+                "num_stages": 4,
+                "num_ctas_per_sm": 2,
+                "use_tma": true,
+                "use_warp_spec": true,
+                "use_stream_k": false,
+                "wgmma_use_late_as": false,
+                "wgmma_split_issue_wait": false,
+                "smem_reuse_mode": "none",
+                "raster_group_m": 1,
+                "producer_stage_unroll": 2,
+                "use_tma_a": false,
+                "use_tma_c": false,
+                "use_tma_as": false,
+                "use_tma_as2": false
+            }
+        ],
+        [
+            2560,
+            4608,
+            {
+                "mma_type": "wgmma",
+                "block_shape": [
+                    24,
+                    256,
+                    128
+                ],
+                "warp_shape": [
+                    24,
+                    32,
+                    128
+                ],
+                "num_stages": 4,
+                "num_ctas_per_sm": 2,
+                "use_tma": true,
+                "use_warp_spec": true,
+                "use_stream_k": false,
+                "wgmma_use_late_as": false,
+                "wgmma_split_issue_wait": false,
+                "smem_reuse_mode": "none",
+                "raster_group_m": 1,
+                "producer_stage_unroll": 2,
+                "use_tma_a": false,
+                "use_tma_c": false,
+                "use_tma_as": false,
+                "use_tma_as2": false
+            }
+        ]
+    ]
+}

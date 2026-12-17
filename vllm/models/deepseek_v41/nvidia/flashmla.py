@@ -1,0 +1,831 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from typing import TYPE_CHECKING, Any, ClassVar, cast
+
+import torch
+
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
+from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.models.deepseek_v4.nvidia.ops.o_proj import compute_fp8_einsum_recipe
+from vllm.models.deepseek_v4.nvidia.ulysses_prefill import UlyssesPrefillMixin
+from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+from vllm.models.deepseek_v41.common.ops import (
+    combine_topk_swa_indices,
+    compute_global_topk_indices_and_lens,
+    dequantize_and_gather_k_cache,
+)
+from vllm.models.deepseek_v41.nvidia.ops.o_proj import (
+    dsv41_o_proj,
+    register_dsv41_o_proj_warmup,
+)
+from vllm.models.deepseek_v41.sparse_mla import (
+    DeepseekV4FlashMLABackend,
+    DeepseekV4FlashMLAMetadata,
+    DeepseekV41SparseSWAMetadataBuilder,
+)
+from vllm.platforms import current_platform
+from vllm.utils.math_utils import round_up
+from vllm.v1.attention.backend import AttentionCGSupport, max_decode_query_len
+from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
+from vllm.v1.attention.ops.flashmla import (
+    flash_mla_sparse_fwd,
+    flash_mla_with_kvcache,
+)
+from vllm.v1.attention.ops.ulysses import UlyssesSplit
+from vllm.v1.hisparse.runtime import (
+    HiSparseCacheHandle,
+    build_hisparse_prefill_staging_plan,
+)
+from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.worker.workspace import current_workspace_manager
+
+if TYPE_CHECKING:
+    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+
+
+class DeepseekSparseSWAFlashMLAMetadataBuilder(DeepseekV41SparseSWAMetadataBuilder):
+    """SWA metadata for the FlashMLA decode path, which allows varlen decode."""
+
+    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: KVCacheSpec,
+    ) -> int | None:
+        # Decode replays use device request boundaries; prefill metadata is
+        # not graph-safe.
+        return max_decode_query_len(vllm_config)
+
+
+class DeepseekSparseSWAFlashMLABackend(DeepseekSparseSWABackend):
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return True
+
+    @staticmethod
+    def get_builder_cls() -> type[DeepseekSparseSWAFlashMLAMetadataBuilder]:
+        return DeepseekSparseSWAFlashMLAMetadataBuilder
+
+
+class DeepseekV4FlashMLAAttention(UlyssesPrefillMixin, DeepseekV4Attention):
+    """FlashMLA sparse MLA attention layer for DeepSeek V4.1 (CUDA)."""
+
+    backend_cls = DeepseekV4FlashMLABackend
+    swa_backend_cls = DeepseekSparseSWAFlashMLABackend
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe(
+            self._o_proj_block_size
+        )
+        if not self.global_cache_only:
+            # A global-cache-only layer builds no output projection.
+            register_dsv41_o_proj_warmup(self)
+        self._prefill_num_heads = self._get_prefill_num_heads()
+        self._init_ulysses("DeepSeek-V4.1", cache_only=self.global_cache_only)
+
+    def _ulysses_unsupported_reason(self) -> str | None:
+        if get_current_vllm_config().attention_config.indexer_sparse_logits:
+            # Candidate consumers then score with SparseMQAIndexer, which
+            # cannot narrow its rows, and would read the candidate blocks the
+            # (narrowed) candidate source left unwritten.
+            return "attention_config.indexer_sparse_logits"
+        return None
+
+    def _fused_qnorm_rope_kv_insert(
+        self,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        positions: torch.Tensor,
+        attn_metadata: Any,
+    ) -> torch.Tensor:
+        split = self._ulysses_step_split(attn_metadata, q.shape[0])
+        if split is None:
+            return super()._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
+        assert positions.dtype == torch.int64
+        swa_metadata = attn_metadata[self.swa_cache_layer.prefix]
+        swa_kv_cache = self.swa_cache_layer.kv_cache
+        # Emit only the n_local_heads real heads: each token's owner runs the
+        # kernel on the pushed rows, so padded heads would never be read.
+        q_out = torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+            q,
+            kv,
+            swa_kv_cache.view(swa_kv_cache.shape[0], -1),
+            swa_metadata.slot_mapping,
+            positions,
+            self.rotary_emb.cos_sin_cache,
+            self.n_local_heads,
+            self.eps,
+            swa_metadata.block_size,
+            False,  # apply_q_norm: qr is normed before wq_b
+            self.kv_mxfp8,
+        )
+        # Push right away, while the compressor still runs on the aux stream.
+        self._ulysses_push(q_out, split)
+        return q_out
+
+    def _get_prefill_num_heads(self) -> int:
+        return (
+            self.n_local_heads
+            if current_platform.is_device_capability_family(90)
+            and self.n_local_heads in (8, 16, 32)
+            else self.padded_heads
+        )
+
+    def _o_proj(self, attn_out: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        return dsv41_o_proj(self, attn_out, positions)
+
+    def _output_by_token(
+        self,
+        output: torch.Tensor,
+        positions: torch.Tensor,
+        swa_metadata: "DeepseekSparseSWAMetadata",
+    ) -> torch.Tensor:
+        """View of the projection's buffer to slice along the token axis."""
+        return output
+
+    @classmethod
+    def get_padded_num_q_heads(cls, num_heads: int) -> int:
+        # FP8 decode kernel only supports h_q = 64 or 128.
+        if num_heads > 128:
+            raise ValueError(
+                f"DeepseekV4 FlashMLA does not support {num_heads} heads "
+                "(FP8 decode kernel requires h_q in {64, 128})."
+            )
+        return 64 if num_heads <= 64 else 128
+
+    def forward_mqa(
+        self,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        positions: torch.Tensor,
+        output: torch.Tensor | QuantizedActivation,
+    ) -> None:
+        # On Ulysses prefill steps q carries only the real heads (see
+        # _fused_qnorm_rope_kv_insert); the output buffer stays padded.
+        pushed = self._ulysses_take_pushed()
+        out_scale = None
+        if isinstance(output, QuantizedActivation):
+            # SM90 K128 writes both buffers by token, including mixed P steps.
+            assert pushed is None and not self.use_pcp
+            out_scale = output.scale
+            output = output.data
+        else:
+            assert output.shape == q.shape or (
+                pushed is not None
+                and q.shape[1] == self.n_local_heads
+                and output.shape[::2] == q.shape[::2]
+            ), f"output buffer shape {output.shape} must match q shape {q.shape}"
+            assert output.dtype == q.dtype, (
+                f"output buffer dtype {output.dtype} must match q dtype {q.dtype}"
+            )
+
+        # Get SWA and indexer metadata from forward context
+        forward_context = get_forward_context()
+        attn_metadata = forward_context.attn_metadata
+
+        if attn_metadata is None:
+            # Warmup dummy run: no real metadata. Reserve the same bf16
+            # gather workspace _forward_prefill would; the dequantize / topk
+            # / sparse_fwd kernels are skipped this step.
+            swa_only = self.compress_ratio == 0
+            N = (
+                0
+                if swa_only
+                else (self.max_model_len + self.compress_ratio - 1)
+                // self.compress_ratio
+            )
+            M = N + self.window_size + self.max_num_batched_tokens
+            if swa_only:
+                top_k = 0
+            else:
+                assert self.topk_indices_buffer is not None
+                top_k = self.topk_indices_buffer.shape[-1]
+            combined_topk = round_up(top_k + self.window_size, 128)
+            current_workspace_manager().get_simultaneous(
+                ((self.PREFILL_CHUNK_SIZE, M, q.shape[-1]), torch.bfloat16),
+                ((self.max_num_batched_tokens, combined_topk), torch.int32),
+                ((self.max_num_batched_tokens,), torch.int32),
+            )
+            output.zero_()
+            return
+
+        assert isinstance(attn_metadata, dict)
+        # Compressed-cache metadata lives on the kv-source layer's prefix;
+        # consumers share that cache and its block table.
+        flashmla_metadata = cast(
+            DeepseekV4FlashMLAMetadata | None,
+            attn_metadata.get(self.compressed_cache_prefix)
+            if self.compressed_cache_prefix is not None
+            else None,
+        )
+        swa_metadata = cast(
+            "DeepseekSparseSWAMetadata | None",
+            attn_metadata.get(self.swa_cache_layer.prefix),
+        )
+        assert swa_metadata is not None
+
+        if out_scale is None:
+            output = self._output_by_token(output, positions, swa_metadata)
+        else:
+            live = swa_metadata.num_decode_tokens + swa_metadata.num_prefill_tokens
+            if live < q.shape[0]:
+                output[live:].zero_()
+                out_scale[live:].fill_(1.0)
+        if self.use_pcp:
+            num_tokens = (
+                swa_metadata.num_decode_tokens + swa_metadata.num_prefill_tokens
+            )
+            output[num_tokens:].zero_()
+            if num_tokens == 0:
+                return
+
+        swa_only = self.compress_ratio == 0
+        # SWA-only layers (compress_ratio == 0) don't have their own KV cache
+        # allocation; consumers read the kv source's cache, which is bound on
+        # the source layer.
+        self_kv_cache = None if swa_only else self._compressed_kv_cache()
+        swa_kv_cache = self.swa_cache_layer.kv_cache
+
+        # Split prefill and decode
+        num_decode_tokens = swa_metadata.num_decode_tokens
+
+        if swa_metadata.num_prefill_tokens > 0:
+            self._forward_prefill(
+                q=q[num_decode_tokens:],
+                positions=positions[num_decode_tokens:],
+                compressed_k_cache=self_kv_cache,
+                swa_k_cache=swa_kv_cache,
+                output=output[num_decode_tokens:],
+                out_scale=out_scale[num_decode_tokens:]
+                if out_scale is not None
+                else None,
+                attn_metadata=flashmla_metadata,
+                swa_metadata=swa_metadata,
+                ulysses_pushed=pushed,
+                ulysses_split=pushed
+                or self._ulysses_step_split(attn_metadata, q.shape[0]),
+            )
+        # Trimming can leave request entries with no query tokens.
+        if num_decode_tokens > 0:
+            self._forward_decode(
+                q=q[:num_decode_tokens],
+                positions=positions,
+                kv_cache=self_kv_cache,
+                swa_metadata=swa_metadata,
+                attn_metadata=flashmla_metadata,
+                swa_only=swa_only,
+                output=output[:num_decode_tokens],
+                out_scale=out_scale[:num_decode_tokens]
+                if out_scale is not None
+                else None,
+            )
+
+    def _hisparse_cache(self) -> HiSparseCacheHandle | None:
+        if self.compressed_cache_prefix is None:
+            return None
+        source = (
+            self
+            if self.is_kv_source
+            else self._static_forward_context[self.compressed_cache_prefix]
+        )
+        cache = getattr(source, "hisparse_cache", None)
+        return cache if cache is not None and cache.view is not None else None
+
+    def _can_overlap_decode_hisparse(
+        self, attn_metadata: dict[str, Any]
+    ) -> bool:
+        if (
+            self.compress_ratio <= 0
+            or not self.is_index_source
+            or self.use_pcp
+            or self.indexer is None
+            or self.topk_indices_buffer is None
+        ):
+            return False
+        if self._hisparse_cache() is None:
+            return False
+        if get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
+            return False
+        swa_metadata = attn_metadata.get(self.swa_cache_layer.prefix)
+        flashmla_metadata = (
+            attn_metadata.get(self.compressed_cache_prefix)
+            if self.compressed_cache_prefix is not None
+            else None
+        )
+        if swa_metadata is None or flashmla_metadata is None:
+            return False
+        if getattr(swa_metadata, "skip_handoff_placeholder_attn", False):
+            return False
+        if swa_metadata.num_prefill_tokens > 0 or swa_metadata.num_decode_tokens <= 0:
+            return False
+        # Skip short-context eager bypass (indexer fills topk directly).
+        indexer_metadata = attn_metadata.get(self.indexer.k_cache.prefix)
+        if (
+            indexer_metadata is not None
+            and indexer_metadata.max_seq_len // self.compress_ratio
+            <= self.indexer.topk_tokens
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+        return True
+
+    def _stage_decode_hisparse_swap(
+        self, attn_metadata: dict[str, Any]
+    ) -> None:
+        hisparse_cache = self._hisparse_cache()
+        assert hisparse_cache is not None and hisparse_cache.view is not None
+        assert self.topk_indices_buffer is not None
+        assert self.compressed_cache_prefix is not None
+        swa_metadata = cast(
+            "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
+        )
+        flashmla_metadata = cast(
+            DeepseekV4FlashMLAMetadata, attn_metadata[self.compressed_cache_prefix]
+        )
+        num_decodes = swa_metadata.num_decodes
+        num_decode_tokens = swa_metadata.num_decode_tokens
+        assert swa_metadata.is_valid_token is not None
+        is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
+        raw_topk = self.topk_indices_buffer[:num_decode_tokens]
+        logical_topk = torch.where(is_valid[:, None], raw_topk, -1)
+        num_valid_rows = flashmla_metadata.query_start_loc[
+            num_decodes : num_decodes + 1
+        ]
+        hisparse_cache.staged_decode_swap_rows = hisparse_cache.stage_swap_in(
+            swa_metadata.token_to_req_indices,
+            flashmla_metadata.block_table[:num_decodes],
+            logical_topk,
+            block_size=hisparse_cache.view.block_size,
+            num_valid_rows=num_valid_rows,
+            return_valid_counts=True,
+            reset_step=True,
+        )
+
+    def _forward_decode(
+        self,
+        q: torch.Tensor,
+        positions: torch.Tensor,
+        kv_cache: torch.Tensor | None,  # None for SWA-only layers
+        swa_metadata: "DeepseekSparseSWAMetadata",
+        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_only: bool,
+        output: torch.Tensor,
+        out_scale: torch.Tensor | None = None,
+    ) -> None:
+        num_decodes = swa_metadata.num_decodes
+        num_decode_tokens = swa_metadata.num_decode_tokens
+
+        topk_indices = None
+        topk_lens = None
+        if not swa_only:
+            # Local indices filled by the index-source layer's indexer.
+            assert attn_metadata is not None
+            assert swa_metadata.is_valid_token is not None
+            assert self.topk_indices_buffer is not None
+            hisparse_cache = self._hisparse_cache()
+            if hisparse_cache is not None:
+                assert hisparse_cache.view is not None
+                if self.is_index_source:
+                    if hisparse_cache.staged_decode_swap_rows is not None:
+                        shared_rows = hisparse_cache.staged_decode_swap_rows
+                        hisparse_cache.staged_decode_swap_rows = None
+                        resolved = hisparse_cache.finish_swap_in(
+                            shared_rows, return_valid_counts=True
+                        )
+                    else:
+                        is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
+                        raw_topk = self.topk_indices_buffer[:num_decode_tokens]
+                        logical_topk = torch.where(is_valid[:, None], raw_topk, -1)
+                        num_valid_rows = attn_metadata.query_start_loc[
+                            num_decodes : num_decodes + 1
+                        ]
+                        resolved = hisparse_cache.swap_in(
+                            swa_metadata.token_to_req_indices,
+                            attn_metadata.block_table[:num_decodes],
+                            logical_topk,
+                            block_size=hisparse_cache.view.block_size,
+                            num_valid_rows=num_valid_rows,
+                            return_valid_counts=True,
+                            reset_step=True,
+                        )
+                    assert isinstance(resolved, tuple)
+                    topk_indices, topk_lens = resolved
+                    hisparse_cache.last_decode_topk_indices = topk_indices
+                    hisparse_cache.last_decode_topk_lens = topk_lens
+                else:
+                    assert hisparse_cache.last_decode_topk_indices is not None
+                    assert hisparse_cache.last_decode_topk_lens is not None
+                    topk_indices = hisparse_cache.last_decode_topk_indices
+                    topk_lens = hisparse_cache.last_decode_topk_lens
+                kv_cache = hisparse_cache.runtime.hot.cache
+            else:
+                block_size = attn_metadata.block_size // self.compress_ratio
+                is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
+                topk_indices, topk_lens = compute_global_topk_indices_and_lens(
+                    self.topk_indices_buffer[:num_decode_tokens],
+                    swa_metadata.token_to_req_indices,
+                    attn_metadata.block_table[:num_decodes],
+                    block_size,
+                    is_valid,
+                )
+
+        self._decode_with_indices(
+            q,
+            positions,
+            kv_cache,
+            swa_metadata,
+            topk_indices,
+            topk_lens,
+            output,
+            out_scale,
+        )
+
+    def _decode_with_indices(
+        self,
+        q: torch.Tensor,
+        positions: torch.Tensor,
+        kv_cache: torch.Tensor | None,
+        swa_metadata: "DeepseekSparseSWAMetadata",
+        topk_indices: torch.Tensor | None,
+        topk_lens: torch.Tensor | None,
+        output: torch.Tensor,
+        out_scale: torch.Tensor | None = None,
+    ) -> None:
+        assert out_scale is None
+        if topk_indices is not None:
+            topk_indices = topk_indices.view(q.shape[0], 1, -1)
+        swa_indices = swa_metadata.decode_swa_indices
+        swa_lens = swa_metadata.decode_swa_lens
+
+        # We treat queries in the same seq as different queries
+        # and later we only attend by generated indices.
+        # q arrives pre-padded to self.padded_heads by the outer wrapper.
+        q = q.unsqueeze(1)
+
+        # Prepare SWA cache (num_blocks, swa_block_size, 1, head_bytes)
+        # Use unsqueeze to preserve strides (handles padded blocks correctly)
+        swa_cache = self.swa_cache_layer.kv_cache.unsqueeze(-2)
+        # Reshape KV cache to (num_blocks, block_size, 1, head_bytes)
+        if kv_cache is not None:
+            kv_cache = kv_cache.unsqueeze(-2)
+
+        # One FlashMLASchedMeta per layer type, shared across all same-type
+        # layers within this decode step. The first forward call per type
+        # triggers the in-kernel planner (allocating tile_scheduler_metadata
+        # and num_splits via PyTorch's graph-aware allocator so CUDA graph
+        # capture reuses the same addresses on replay); subsequent same-type
+        # layers see have_initialized=True and skip the planner.
+        tile_metadata = {
+            0: swa_metadata.tile_sched_swaonly,
+            1: swa_metadata.tile_sched_c1a,
+            2: swa_metadata.tile_sched_c2a,
+        }[self.compress_ratio]
+        assert tile_metadata is not None, (
+            "swa_metadata missing tile_sched entry for "
+            f"compress_ratio={self.compress_ratio}; "
+            "DeepseekSparseSWAMetadataBuilder.build_tile_scheduler did not "
+            "allocate one for this layer type."
+        )
+
+        out, _ = flash_mla_with_kvcache(
+            q=q,
+            k_cache=swa_cache,
+            block_table=None,
+            head_dim_v=512,
+            tile_scheduler_metadata=tile_metadata,
+            cache_seqlens=None,
+            is_fp8_kvcache=True,
+            indices=swa_indices,
+            topk_length=swa_lens,
+            softmax_scale=self.scale,
+            attn_sink=self.attn_sink,
+            extra_k_cache=kv_cache,
+            extra_indices_in_kvcache=topk_indices,
+            extra_topk_length=topk_lens,
+            out=output.unsqueeze(1),
+        )
+
+    def _forward_prefill(
+        self,
+        q: torch.Tensor,
+        positions: torch.Tensor,
+        compressed_k_cache: torch.Tensor | None,  # None for SWA-only layers
+        swa_k_cache: torch.Tensor,
+        output: torch.Tensor,
+        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_metadata: "DeepseekSparseSWAMetadata",
+        ulysses_pushed: UlyssesSplit | None = None,
+        ulysses_split: UlyssesSplit | None = None,
+        out_scale: torch.Tensor | None = None,
+    ) -> None:
+        """``ulysses_split``: the step runs the Ulysses exchange. With
+        ``ulysses_pushed`` (the same split) q was already pushed in
+        _fused_qnorm_rope_kv_insert and every chunk runs only on the owned
+        tokens; without it (e.g. QNorm ran inside a replayed CUDA graph) every
+        chunk pushes, runs and pulls on its own."""
+        swa_only = self.compress_ratio == 0
+
+        num_prefill_tokens = swa_metadata.num_prefill_tokens
+        num_decodes = swa_metadata.num_decodes
+        num_decode_tokens = swa_metadata.num_decode_tokens
+
+        # Use pre-computed prefill metadata.
+        seq_lens = swa_metadata.prefill_seq_lens
+        gather_lens = swa_metadata.prefill_gather_lens
+        assert seq_lens is not None
+        assert gather_lens is not None
+
+        # Derive prefill-local token offsets from the full query_start_loc_cpu.
+        query_start_loc_cpu = swa_metadata.query_start_loc_cpu
+        query_start_loc = swa_metadata.query_start_loc
+        assert query_start_loc_cpu is not None
+        assert query_start_loc is not None
+        prefill_token_base = query_start_loc_cpu[num_decodes]
+
+        # Local indices filled by the index source; SWA-only layers pass
+        # top_k=0 and never read them.
+        assert self.topk_indices_buffer is not None
+        topk_indices = self.topk_indices_buffer[num_decode_tokens:]
+        topk_indices = topk_indices[:num_prefill_tokens]
+        top_k = 0 if swa_only else topk_indices.shape[-1]
+        chunk_plan = swa_metadata.get_prefill_chunk_plan(
+            compress_ratio=self.compress_ratio,
+            prefill_chunk_size=self.PREFILL_CHUNK_SIZE,
+            # v4.1: every cr>0 layer (including cr==1) gathers a full-length
+            # compressed region; only cr==0 layers are SWA-only.
+            has_compressed=not swa_only,
+        )
+        assert chunk_plan, "prefill chunk plan must be non-empty when num_prefills > 0"
+        workspace_manager = current_workspace_manager()
+        combined_topk = round_up(top_k + self.window_size, 128)
+        index_specs = (
+            ((self.max_num_batched_tokens, combined_topk), torch.int32),
+            ((self.max_num_batched_tokens,), torch.int32),
+        )
+        has_retained_many = hasattr(workspace_manager, "get_retained_many")
+        for chunk_idx, chunk in enumerate(chunk_plan):
+            chunk_start, chunk_end, chunk_N, chunk_M = chunk
+            chunk_size = chunk_end - chunk_start
+            query_start = (
+                query_start_loc_cpu[num_decodes + chunk_start] - prefill_token_base
+            )
+            query_end = (
+                query_start_loc_cpu[num_decodes + chunk_end] - prefill_token_base
+            )
+            num_chunk_tokens = int(query_end - query_start)
+            kv_spec = ((chunk_size, chunk_M, q.shape[-1]), torch.bfloat16)
+            chunk_index_specs = (
+                ((num_chunk_tokens, combined_topk), torch.int32),
+                ((num_chunk_tokens,), torch.int32),
+            )
+            idx_intact = False
+            if swa_only:
+                if has_retained_many and self.layer_id < 2:
+                    # L0 and L1 share identical SWA-only combined_indices/lens.
+                    # Allocate kv first so get_retained_many guarantees disjointness.
+                    (kv,) = workspace_manager.get_simultaneous(kv_spec)
+                    swa_idx_group = ("dsv41_swa_idx", self.compress_ratio)
+                    (combined_indices_out, combined_lens_out), idx_intact = (
+                        workspace_manager.get_retained_many(
+                            ("swa_idx", chunk),
+                            *chunk_index_specs,
+                            group=swa_idx_group,
+                            reset_group=(self.layer_id == 0 and chunk_idx == 0),
+                            min_head_bytes=kv.nbytes,
+                        )
+                    )
+                    if self.layer_id == 0:
+                        idx_intact = False
+                else:
+                    kv, combined_indices_out, combined_lens_out = (
+                        workspace_manager.get_simultaneous(kv_spec, *index_specs)
+                    )
+                    combined_indices_out = combined_indices_out[:num_chunk_tokens]
+                    combined_lens_out = combined_lens_out[:num_chunk_tokens]
+            else:
+                assert attn_metadata is not None
+                if has_retained_many:
+                    # Pack compressed KV + combined_indices/lens per chunk in the
+                    # workspace tail so multi-chunk batches stay 100% resident
+                    # across consumer layers sharing one kv_source (and skip both
+                    # soft-FP4 dequant and combine_topk_swa_indices).
+                    prefill_group = ("dsv41_prefill", self.compressed_cache_prefix)
+                    (kv, combined_indices_out, combined_lens_out), intact = (
+                        workspace_manager.get_retained_many(
+                            (self.compressed_cache_prefix, chunk),
+                            kv_spec,
+                            *chunk_index_specs,
+                            group=prefill_group,
+                            reset_group=(self.is_kv_source and chunk_idx == 0),
+                        )
+                    )
+                    # Indices are reusable only when both intact AND produced by
+                    # this layer's index_source (which matches kv_source on P
+                    # L2..19; on D L24/28/32/36 is_index_source is True and
+                    # recomputes combined_indices while keeping kv intact).
+                    idx_intact = intact and not self.is_index_source
+                else:
+                    combined_indices_out, combined_lens_out = (
+                        workspace_manager.get_simultaneous(*index_specs)
+                    )
+                    combined_indices_out = combined_indices_out[:num_chunk_tokens]
+                    combined_lens_out = combined_lens_out[:num_chunk_tokens]
+                    kv, intact = workspace_manager.get_retained(
+                        (self.compressed_cache_prefix, chunk), *kv_spec
+                    )
+                if self.is_kv_source or not intact:
+                    block_table = attn_metadata.block_table[num_decodes:]
+                    chunk_bt = block_table[chunk_start:chunk_end]
+                    comp_seq_lens = (
+                        seq_lens[chunk_start:chunk_end] // self.compress_ratio
+                    )
+                    hisparse_cache = self._hisparse_cache()
+                    if hisparse_cache is not None:
+                        assert hisparse_cache.view is not None
+                        rows_per_block = hisparse_cache.view.block_size
+                        if chunk_N > 0:
+                            if attn_metadata.is_handoff_placeholder:
+                                dequantize_and_gather_k_cache(
+                                    kv[:, :chunk_N],
+                                    hisparse_cache.view.cache,
+                                    seq_lens=comp_seq_lens,
+                                    gather_lens=None,
+                                    block_table=chunk_bt,
+                                    block_size=rows_per_block,
+                                    offset=0,
+                                )
+                            else:
+                                state_indices = (
+                                    attn_metadata.state_indices
+                                    if attn_metadata.state_indices is not None
+                                    else hisparse_cache.runtime.request_state_indices
+                                )
+                                assert state_indices is not None
+                                chunk_state_indices = state_indices[
+                                    num_decodes + chunk_start : num_decodes + chunk_end
+                                ]
+                                if (
+                                    hisparse_cache.all_context_pages_resident
+                                    and hisparse_cache.block_table is not None
+                                ):
+                                    res_bt = hisparse_cache.block_table.index_select(
+                                        0,
+                                        chunk_state_indices.to(torch.long).clamp(min=0),
+                                    )
+                                    dequantize_and_gather_k_cache(
+                                        kv[:, :chunk_N],
+                                        hisparse_cache.view.cache,
+                                        seq_lens=comp_seq_lens,
+                                        gather_lens=None,
+                                        block_table=res_bt,
+                                        block_size=rows_per_block,
+                                        offset=0,
+                                    )
+                                else:
+                                    assert compressed_k_cache is not None
+                                    assert swa_metadata.prefill_seq_lens_cpu is not None
+                                    comp_lens_cpu = (
+                                        swa_metadata.prefill_seq_lens_cpu[
+                                            chunk_start:chunk_end
+                                        ]
+                                        // self.compress_ratio
+                                    )
+                                    staging_block_capacity = int(
+                                        (
+                                            (comp_lens_cpu + rows_per_block - 1)
+                                            // rows_per_block
+                                        )
+                                        .sum()
+                                        .item()
+                                    )
+                                    if staging_block_capacity > 0:
+                                        plan = build_hisparse_prefill_staging_plan(
+                                            chunk_bt,
+                                            comp_seq_lens,
+                                            rows_per_block,
+                                            staging_block_capacity,
+                                        )
+                                        if hisparse_cache.block_table is not None:
+                                            plan.ensure_gpu_sources(
+                                                hisparse_cache.block_table,
+                                                chunk_state_indices,
+                                                rows_per_block,
+                                            )
+                                        staged = (
+                                            hisparse_cache.runtime.gather_prefill_cache(
+                                                compressed_k_cache,
+                                                plan,
+                                                resident_cache=hisparse_cache.view.cache,
+                                            )
+                                        )
+                                        dequantize_and_gather_k_cache(
+                                            kv[:, :chunk_N],
+                                            staged,
+                                            seq_lens=comp_seq_lens,
+                                            gather_lens=None,
+                                            block_table=plan.block_table,
+                                            block_size=rows_per_block,
+                                            offset=0,
+                                        )
+                    else:
+                        dequantize_and_gather_k_cache(
+                            kv[:, :chunk_N],
+                            compressed_k_cache,
+                            seq_lens=comp_seq_lens,
+                            gather_lens=None,
+                            block_table=chunk_bt,
+                            block_size=attn_metadata.block_size // self.compress_ratio,
+                            offset=0,
+                        )
+
+            # Gather SWA KV
+            swa_block_table = swa_metadata.block_table[num_decodes:]
+            dequantize_and_gather_k_cache(
+                kv[:chunk_size],
+                swa_k_cache,
+                seq_lens=seq_lens[chunk_start:chunk_end],
+                gather_lens=gather_lens[chunk_start:chunk_end],
+                block_table=swa_block_table[chunk_start:chunk_end],
+                block_size=swa_metadata.block_size,
+                offset=chunk_N,
+            )
+
+            # Combine the topk indices and SWA indices for gathered KV cache
+            if idx_intact:
+                combined_indices, combined_lens = (
+                    combined_indices_out,
+                    combined_lens_out,
+                )
+            else:
+                combined_indices, combined_lens = combine_topk_swa_indices(
+                    topk_indices[query_start:query_end],
+                    query_start_loc[
+                        num_decodes + chunk_start : num_decodes + chunk_end + 1
+                    ],
+                    seq_lens[chunk_start:chunk_end],
+                    gather_lens[chunk_start:chunk_end],
+                    self.window_size,
+                    self.compress_ratio,
+                    top_k,
+                    chunk_M,
+                    chunk_N,
+                    out=(combined_indices_out, combined_lens_out),
+                )
+            kv_c = kv.view(-1, 1, q.shape[-1])
+            if ulysses_pushed is not None:
+                self._ulysses_owned_rows(
+                    ulysses_pushed,
+                    int(query_start),
+                    int(query_end),
+                    kv_c,
+                    combined_indices,
+                    combined_lens,
+                )
+            elif ulysses_split is not None:
+                self._ulysses_chunk(
+                    q[query_start:query_end],
+                    kv_c,
+                    combined_indices,
+                    combined_lens,
+                    output[query_start:query_end],
+                )
+            else:
+                self._prefill_chunk(
+                    q,
+                    positions,
+                    kv_c,
+                    combined_indices,
+                    combined_lens,
+                    output,
+                    slice(query_start, query_end),
+                    out_scale,
+                )
+        if ulysses_pushed is not None:
+            self._ulysses_pull(output, ulysses_pushed)
+
+    def _prefill_chunk(
+        self,
+        q: torch.Tensor,
+        positions: torch.Tensor,
+        kv: torch.Tensor,
+        indices: torch.Tensor,
+        lengths: torch.Tensor,
+        output: torch.Tensor,
+        chunk: slice,
+        out_scale: torch.Tensor | None = None,
+    ) -> None:
+        assert out_scale is None
+        flash_mla_sparse_fwd(
+            q=q[chunk, : self._prefill_num_heads],
+            kv=kv,
+            indices=indices.unsqueeze(1),
+            sm_scale=self.scale,
+            attn_sink=self.attn_sink[: self._prefill_num_heads],
+            topk_length=lengths,
+            out=output[chunk, : self._prefill_num_heads],
+        )
